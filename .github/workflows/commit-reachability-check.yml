@@ -1,0 +1,114 @@
+name: Commit Reachability Check
+
+on:
+  schedule:
+    # Weekly on Sunday 18:53 UTC (Monday 03:53 JST)
+    - cron: '53 18 * * 0'
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Commit SHA to check (40 lowercase hex chars; defaults to the monitored commit)'
+        required: false
+        type: string
+        default: '4f971852f852a2df30947ad55ad3e290ff62bcd2'
+  pull_request:
+    paths:
+      - '.github/workflows/commit-reachability-check.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commit-reachability-check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-commit:
+    name: Check commit Web and API status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check commit Web and API reachability
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_SHA: '4f971852f852a2df30947ad55ad3e290ff62bcd2'
+          INPUT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -uo pipefail
+
+          target_sha="${INPUT_SHA:-$DEFAULT_SHA}"
+          if ! [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit_sha format (expected 40 lowercase hex characters)."
+            exit 1
+          fi
+
+          web_url="https://github.com/${REPO}/commit/${target_sha}"
+          api_path="repos/${REPO}/commits/${target_sha}"
+
+          web_code="$(curl -sS -o /dev/null -w '%{http_code}' -L --max-redirs 5 --max-time 30 "$web_url" 2>/dev/null || echo '000')"
+
+          api_raw="$(mktemp)"
+          trap 'rm -f "$api_raw"' EXIT
+
+          api_exit=0
+          gh api -i "$api_path" >"$api_raw" 2>/dev/null || api_exit=$?
+
+          api_code="$(tr -d '\r' < "$api_raw" | awk 'NR==1 && $1 ~ /^HTTP\// { print $2; found=1; exit } END { if (!found) print "000" }')"
+          api_body="$(tr -d '\r' < "$api_raw" | awk 'BEGIN{body=0} body{print} /^$/{if(!body) body=1}')"
+          api_sha=""
+          if [[ "$api_code" == "200" ]]; then
+            api_sha="$(printf '%s' "$api_body" | jq -r '.sha // empty' 2>/dev/null || true)"
+          fi
+
+          sha_match="false"
+          if [[ "$api_code" == "200" && "$api_sha" == "$target_sha" ]]; then
+            sha_match="true"
+          fi
+
+          {
+            echo "### Commit Reachability Check"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Repository | \`${REPO}\` |"
+            echo "| Target SHA | \`${target_sha}\` |"
+            echo "| Web HTTP Status | \`${web_code}\` (baseline: \`200\`) |"
+            echo "| API HTTP Status | \`${api_code}\` (baseline: \`200\`) |"
+            echo "| API Exit Code | \`${api_exit}\` |"
+            echo "| API SHA Match | \`${sha_match}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "repository=${REPO}"
+          echo "target_sha=${target_sha}"
+          echo "web_http_status=${web_code}"
+          echo "api_http_status=${api_code}"
+          echo "api_exit_code=${api_exit}"
+          echo "api_sha_match=${sha_match}"
+
+          case "$web_code" in
+            404|410|422) web_unresolvable=true ;;
+            *) web_unresolvable=false ;;
+          esac
+          case "$api_code" in
+            404|410|422) api_unresolvable=true ;;
+            *) api_unresolvable=false ;;
+          esac
+
+          if [[ "$web_unresolvable" == "true" || "$api_unresolvable" == "true" ]]; then
+            echo "result=UNRESOLVABLE"
+            echo "- Result: **UNRESOLVABLE** (detected 404/410/422; object is no longer resolvable)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Commit object is no longer resolvable (web=${web_code}, api=${api_code})."
+            exit 1
+          fi
+
+          if [[ "$web_code" != "200" || "$api_code" != "200" || "$api_exit" != "0" || "$sha_match" != "true" ]]; then
+            echo "result=CHANGED"
+            echo "- Result: **CHANGED** (status deviated from baseline 200/200 with matching SHA)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Commit status changed from baseline (web=${web_code}, api=${api_code}, api_exit=${api_exit}, sha_match=${sha_match})."
+            exit 1
+          fi
+
+          echo "result=UNCHANGED"
+          echo "- Result: **UNCHANGED** (matches baseline 200/200 with matching SHA)" >> "$GITHUB_STEP_SUMMARY"
+          echo "No change from baseline (web=200, api=200, sha_match=true)."
